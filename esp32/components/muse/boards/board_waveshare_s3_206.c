@@ -96,6 +96,16 @@ static lv_display_t *display_start(lv_indev_t **touch)
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
     adapter_cfg.task_priority = MUSE_UI_PRIORITY;
+    /* LOCAL ADDITION (not in the upstream SDK): the adapter's 8 KB stack
+     * overflowed ("stack overflow in task lvgl", on waking with the world
+     * clock's page up). With apps built in, drawing any image or canvas asks
+     * every image decoder about it on this task, and LVGL's JPEG decoder
+     * answers from a 4.3 KB stack frame (decoder_info in lv_tjpgd.c). Twice
+     * the stack, in PSRAM, as the K10 has it: this build runs from PSRAM
+     * (CONFIG_SPIRAM_XIP_FROM_PSRAM), so flash writes leave the cache on and
+     * a PSRAM stack is safe, and it hands 8 KB of internal RAM back. */
+    adapter_cfg.task_stack_size = 16 * 1024;
+    adapter_cfg.stack_in_psram = true;
     if (esp_lv_adapter_init(&adapter_cfg) != ESP_OK) {
         return NULL;
     }

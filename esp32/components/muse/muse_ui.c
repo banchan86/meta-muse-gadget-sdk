@@ -78,6 +78,7 @@
 #if CONFIG_MUSE_APP_VIEW
 #include "muse_app_view.h"
 #endif
+#include "muse_world_clock.h"   /* LOCAL ADDITION */
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
 #endif
@@ -152,6 +153,11 @@ static lv_obj_t *s_face;
 static lv_obj_t *s_app_page;        /* NULL: no such page (Run apps is off) */
 static bool s_app_page_started;     /* its app was started once, ahead of its first showing */
 #endif
+#ifdef MUSE_WORLD_CLOCK
+/* LOCAL ADDITION (not in the upstream SDK): the world clock's page, the one
+ * before Settings (muse_world_clock.h). */
+static lv_obj_t *s_clock_page;      /* NULL: no such page (the screen is too small for it) */
+#endif
 
 static void update_tileview_swipe(void)
 {
@@ -199,7 +205,9 @@ bool muse_ui_volume_swiping(void)
     return s_volume_swiping;
 }
 static lv_obj_t *s_settings;
-#if CONFIG_MUSE_LATEST_REPLY || defined(APP_PAGE)
+#if defined(MUSE_WORLD_CLOCK)
+#define PAGE_DOTS 4   /* LOCAL ADDITION: the face, the app's page, the world clock, Settings */
+#elif CONFIG_MUSE_LATEST_REPLY || defined(APP_PAGE)
 #define PAGE_DOTS 3
 #else
 #define PAGE_DOTS 2
@@ -1553,6 +1561,18 @@ static void build_screen(void)
             s_settings_col = 2;
         }
 #endif
+#ifdef MUSE_WORLD_CLOCK
+        if (!s_small && s_w >= 360 && s_h >= 440) {
+            /* LOCAL ADDITION: the world clock's page, the last before Settings. */
+            s_clock_page = lv_tileview_add_tile(s_tv, s_settings_col, 0, LV_DIR_HOR);
+            lv_obj_set_scrollbar_mode(s_clock_page, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_remove_flag(s_clock_page, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_bg_color(s_clock_page, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(s_clock_page, LV_OPA_COVER, 0);
+            muse_world_clock_build(s_clock_page, s_w, s_h);
+            s_settings_col++;
+        }
+#endif
         s_page_dots = s_settings_col + 1;
         s_settings = lv_tileview_add_tile(s_tv, s_settings_col, 0, LV_DIR_LEFT);
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
@@ -2178,6 +2198,19 @@ static void update_chrome(float now)
         }
 #else
         int selected = page;
+#endif
+#ifdef MUSE_WORLD_CLOCK
+        /* LOCAL ADDITION: the world clock's page. Its rows fill the screen, so
+         * the dots are hidden on it, as on the app's page. */
+        if (s_clock_page) {
+            if (lv_tileview_get_tile_active(s_tv) == s_clock_page) {
+                selected = s_settings_col - 1;
+                hide_dots = true;
+            } else if (page) {
+                selected = s_settings_col;
+            }
+            muse_world_clock_tick();
+        }
 #endif
         int shown = selected * 2 + subpage;
         if (shown != s_shown_page) {
