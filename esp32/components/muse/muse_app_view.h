@@ -101,6 +101,30 @@ void muse_app_view_set_nav(muse_app_view_nav_fn fn);
 void muse_app_view_set_home(void (*open)(void));
 bool muse_app_view_home(void);
 
+/*
+ * LOCAL ADDITION (not in the upstream SDK): one installed app gets a swipe
+ * page of its own, between the face and Settings, instead of covering the UI.
+ * The UI gives the view that page's tile; the page's app is then built inside
+ * it, keeps running while another page shows (a countdown carries on), gets
+ * the buttons only while its page shows, and isn't closed by the exit hold or
+ * the power key. Any other app, and the launcher, still cover the UI.
+ */
+#define MUSE_APP_VIEW_PAGE_APP "timer"   /* the installed app's id */
+/* The UI, when it builds its pages (LVGL's task): the tile to build in. */
+void muse_app_view_set_page(lv_obj_t *tile);
+/* The apps runtime: how to start the page's app (called on LVGL's task: post and return). */
+void muse_app_view_set_page_runner(void (*run)(void));
+/* The apps runtime (its task), just before muse_app_view_open(): this open is the page's app. */
+void muse_app_view_page_next(bool page);
+/* The UI: the page is, or is no longer, the page on screen. Showing it starts
+ * its app if none runs. */
+void muse_app_view_page_shown(bool shown);
+/* The UI: starts the page's app ahead of its first showing, if none runs. */
+void muse_app_view_page_start(void);
+/* The UI: true once after the page's app closed while its page showed (its
+ * own Back, a crash, a call): the UI goes back to the face. */
+bool muse_app_view_page_exited(void);
+
 /* A call or the video view is starting: closes the app first. */
 void muse_app_view_preempt(int reason);
 

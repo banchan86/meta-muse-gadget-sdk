@@ -18,9 +18,19 @@
 
 #include "board_capabilities.h"
 
+#include <math.h>
+
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#include "muse_audio.h"
 #include "muse_board.h"
 #include "capabilities_registry.h"
 #include "muse_state.h"
+#include "muse_voice.h"
 
 /* The well-known battery, exactly as components/muse_apps/sdk/api/api.json has it. */
 static const capability_field_t s_battery_fields[] = {
@@ -55,9 +65,100 @@ static const capability_t s_battery = {
     .read = battery_read,
 };
 
+/*
+ * LOCAL ADDITION (not in the upstream SDK): the well-known speaker, exactly
+ * as components/muse_apps/sdk/api/api.json has it, so an app can beep. Tones
+ * are queued and played by a small task of their own: an action must not
+ * block. A tone is refused while Muse listens, thinks or speaks or a call is
+ * on, and one already playing stops when that starts, so it never talks over
+ * the voice path, which owns the speaker then. It goes through
+ * muse_audio_write(), so the speaker's mute setting and volume apply.
+ */
+typedef struct {
+    uint16_t hz, ms;
+    uint8_t volume;
+} tone_t;
+
+static QueueHandle_t s_tones;
+
+static bool speaker_busy(void)
+{
+    return muse_voice_in_call() || muse_state_mode(NULL) != MUSE_MODE_IDLE;
+}
+
+static void tone_task(void *arg)
+{
+    (void)arg;
+    static int16_t buf[MUSE_AUDIO_CHUNK];
+    tone_t t;
+    for (;;) {
+        if (xQueueReceive(s_tones, &t, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const int total = MUSE_AUDIO_RATE * t.ms / 1000;
+        const int ramp = MUSE_AUDIO_RATE / 200;   /* 5 ms in and out: no click */
+        const float step = 2.0f * (float)M_PI * t.hz / MUSE_AUDIO_RATE;
+        const float amp = 12000.0f * t.volume / 100.0f;
+        float phase = 0;
+        for (int done = 0; done < total && !speaker_busy();) {
+            int n = total - done < MUSE_AUDIO_CHUNK ? total - done : MUSE_AUDIO_CHUNK;
+            for (int i = 0; i < n; i++) {
+                int at = done + i, left = total - 1 - at;
+                float env = at < ramp ? (float)at / ramp : left < ramp ? (float)left / ramp : 1.0f;
+                buf[i] = (int16_t)(sinf(phase) * amp * env);
+                phase += step;
+                if (phase > 2.0f * (float)M_PI) {
+                    phase -= 2.0f * (float)M_PI;
+                }
+            }
+            if (muse_audio_write(buf, n) != ESP_OK) {
+                break;   /* the codecs are resting: nothing to play it on */
+            }
+            done += n;
+        }
+    }
+}
+
+static int speaker_call(const capability_t *dev, int action, const float *params, int n_params, const char *text)
+{
+    (void)dev;
+    (void)text;
+    if (action != 0 || n_params < 2 || !s_tones || speaker_busy()) {
+        return -1;
+    }
+    tone_t t = { .hz = (uint16_t)params[0], .ms = (uint16_t)params[1], .volume = n_params > 2 ? (uint8_t)params[2] : 100 };
+    return xQueueSend(s_tones, &t, 0) == pdTRUE ? 0 : -1;
+}
+
+static const capability_field_t s_tone_params[] = {
+    {"hz", "Hz", 100, 8000},
+    {"ms", "ms", 1, 2000},
+    {"volume", "%", 0, 100},
+};
+
+static const capability_action_t s_speaker_actions[] = {
+    { .name = "tone", .desc = "Plays a tone.", .params = s_tone_params, .n_params = 3 },
+};
+
+static const capability_t s_speaker = {
+    .name = "speaker",
+    .desc = "Beeps on the gadget's speaker; ERR_BUSY while Muse listens or speaks.",
+    .actions = s_speaker_actions,
+    .n_actions = 1,
+    .call = speaker_call,
+};
+
 void board_capabilities_init(void)
 {
     if (muse_board && muse_board->read_power) {
         capabilities_registry_register(&s_battery);
+    }
+    /* LOCAL ADDITION: the speaker, on boards with one. */
+    if (muse_board && muse_board->audio_init && !muse_board->mic_init) {
+        s_tones = xQueueCreate(4, sizeof(tone_t));
+        if (s_tones && xTaskCreateWithCaps(tone_task, "muse_tone", 4096, NULL, 4, NULL,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+            capabilities_registry_register(&s_speaker);
+        }
     }
 }

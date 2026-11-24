@@ -1422,6 +1422,9 @@ static void run(req_t *r)
 #endif
     const muse_app_view_cbs_t cbs = {.input = on_view_input, .exit = on_view_exit};
     xQueueReset(s_inputs);
+    /* LOCAL ADDITION: only the swipe page's own request comes from the view
+     * with an installed app's bytes; that app is built in its page. */
+    muse_app_view_page_next(r->kind == REQ_RUN_BYTES && r->o.from == MUSE_APPS_FROM_VIEW);
     if (!muse_app_view_open(&cbs)) {
         unload();
         run_failed(r, covered, "no_display", "the screen isn't available");
@@ -1810,6 +1813,17 @@ static void open_launcher(void)
     post_req(&r);
 }
 
+/* LOCAL ADDITION: the swipe page asks for its app (muse_app_view.h). The
+ * store reads it and hands it to run(), which builds it in the page. Nobody
+ * is told if it isn't installed: the page keeps its placeholder. */
+static void run_page_app(void)
+{
+    static const muse_apps_origin_t origin = {.from = MUSE_APPS_FROM_VIEW};
+    if (muse_settings_apps_on()) {
+        muse_apps_store_open(&origin, MUSE_APP_VIEW_PAGE_APP);
+    }
+}
+
 void muse_apps_start(muse_apps_result_fn send_result)
 {
     s_send_result = send_result;
@@ -1843,6 +1857,7 @@ void muse_apps_start(muse_apps_result_fn send_result)
     if (pthread_create(&t, NULL, app_task, NULL) == 0) {
         pthread_detach(t);
         muse_app_view_set_home(open_launcher);
+        muse_app_view_set_page_runner(run_page_app);   /* LOCAL ADDITION */
     } else {
         ESP_LOGE(TAG, "couldn't start the app task");
         vQueueDeleteWithCaps(s_reqs);   /* nobody would answer: requests are refused instead */

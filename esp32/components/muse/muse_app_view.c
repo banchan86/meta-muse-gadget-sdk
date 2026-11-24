@@ -46,6 +46,13 @@ static atomic_int s_long_button;    /* the button whose long press is pending, 0
 static esp_timer_handle_t s_exit_timer;
 static atomic_bool s_exit_swallow;  /* the hold closed the app: its release goes to nobody */
 static _Atomic(muse_app_view_nav_fn) s_nav;  /* the app's keypad navigation, if on */
+/* LOCAL ADDITION: the swipe page that hosts one app (muse_app_view.h). */
+static lv_obj_t *s_page;            /* its tile, or NULL: no such page (LVGL's lock) */
+static atomic_bool s_page_next;     /* the next open is the page's app */
+static atomic_bool s_paged;         /* the open view is built in the page, not over the UI */
+static atomic_bool s_page_shown;    /* the page is the one on screen */
+static atomic_bool s_page_exit;     /* the page's app closed while its page showed */
+static void (*_Atomic s_page_run)(void);
 
 void muse_app_view_lock(void)
 {
@@ -160,7 +167,10 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
     if (s_root) {
         lv_obj_delete(s_root);
     }
-    s_root = lv_obj_create(lv_screen_active());
+    /* LOCAL ADDITION: the page's app is built in its tile; anything else covers the UI. */
+    bool paged = atomic_exchange(&s_page_next, false) && s_page;
+    atomic_store(&s_paged, false);
+    s_root = lv_obj_create(paged ? s_page : lv_screen_active());
     if (s_root) {
         lv_obj_remove_style_all(s_root);
         lv_obj_set_pos(s_root, 0, 0);
@@ -169,7 +179,10 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
         lv_obj_set_style_bg_color(s_root, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
         lv_obj_set_style_text_color(s_root, lv_color_white(), 0);
-        lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN);
+        /* In the page, a sideways drag the app doesn't use passes up to the
+         * page strip, so the pages still swipe. */
+        lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE |
+                                   (paged ? LV_OBJ_FLAG_SCROLL_CHAIN_VER : LV_OBJ_FLAG_SCROLL_CHAIN));
         lv_obj_add_flag(s_root, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_root, on_touch, LV_EVENT_PRESSED, NULL);
         lv_obj_add_event_cb(s_root, on_touch, LV_EVENT_PRESSING, NULL);
@@ -177,6 +190,7 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
         lv_obj_add_event_cb(s_root, on_touch, LV_EVENT_PRESS_LOST, NULL);
         lv_obj_add_event_cb(s_root, on_gesture, LV_EVENT_GESTURE, NULL);
         lv_obj_move_foreground(s_root);
+        atomic_store(&s_paged, paged);
         s_touch_down = false;
         s_cbs = *cbs;
         atomic_store(&s_talk_to_muse, false);
@@ -192,6 +206,7 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
          * buttons stay its own, and the video keeps the screen. */
         if (muse_voice_in_call() || video_open()) {
             atomic_store(&s_open, false);
+            atomic_store(&s_paged, false);
             lv_obj_delete(s_root);
             s_root = NULL;
         }
@@ -205,7 +220,11 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
 
 void muse_app_view_close(void)
 {
-    atomic_store(&s_open, false);
+    bool was_open = atomic_exchange(&s_open, false);
+    /* LOCAL ADDITION: the page's app going away under the user's eyes sends the UI back to the face. */
+    if (atomic_exchange(&s_paged, false) && was_open && atomic_load(&s_page_shown)) {
+        atomic_store(&s_page_exit, true);
+    }
     atomic_store(&s_nav, NULL);
     atomic_store(&s_long_button, 0);
     if (s_long_timer) {
@@ -293,7 +312,56 @@ void muse_app_view_preempt(int reason)
 
 bool muse_app_view_tick(void)
 {
-    return atomic_load(&s_open);
+    /* LOCAL ADDITION: an app in its own page covers nothing. */
+    return atomic_load(&s_open) && !atomic_load(&s_paged);
+}
+
+/* ---- LOCAL ADDITION: the swipe page that hosts one app ---- */
+
+void muse_app_view_set_page(lv_obj_t *tile)
+{
+    s_page = tile;
+}
+
+void muse_app_view_set_page_runner(void (*run)(void))
+{
+    atomic_store(&s_page_run, run);
+}
+
+void muse_app_view_page_next(bool page)
+{
+    atomic_store(&s_page_next, page);
+}
+
+void muse_app_view_page_start(void)
+{
+    void (*run)(void) = atomic_load(&s_page_run);
+    if (s_page && run && !atomic_load(&s_open)) {
+        run();
+    }
+}
+
+void muse_app_view_page_shown(bool shown)
+{
+    bool was = atomic_exchange(&s_page_shown, shown);
+    if (shown == was) {
+        return;
+    }
+    if (shown) {
+        muse_app_view_page_start();
+    } else {
+        /* A button the app holds is no longer its own: neither its release nor its hold timer. */
+        atomic_store(&s_app_down, 0);
+        atomic_store(&s_long_button, 0);
+        if (s_long_timer) {
+            esp_timer_stop(s_long_timer);
+        }
+    }
+}
+
+bool muse_app_view_page_exited(void)
+{
+    return atomic_exchange(&s_page_exit, false);
 }
 
 /* ---- Buttons (the input task) ---- */
@@ -312,7 +380,8 @@ static void button_edge(int button, bool press, bool release)
             esp_timer_stop(s_long_timer);
             esp_timer_start_once(s_long_timer, LONG_PRESS_US);
         }
-        if (!release && exit_button && s_exit_timer) {
+        /* LOCAL ADDITION: the page's app isn't closed by the hold; swiping away leaves it. */
+        if (!release && exit_button && s_exit_timer && !atomic_load(&s_paged)) {
             esp_timer_stop(s_exit_timer);
             esp_timer_start_once(s_exit_timer, EXIT_HOLD_US);
         }
@@ -336,6 +405,11 @@ unsigned muse_app_view_buttons(unsigned ev)
 {
     /* A pairing prompt (drawn above the app) still takes its confirming press. */
     if (!atomic_load(&s_open) || muse_link_state() == MUSE_LINK_CONFIRM) {
+        return ev;
+    }
+    /* LOCAL ADDITION: the page's app has the buttons only while its page shows;
+     * on the face the talk button still talks to Muse. */
+    if (atomic_load(&s_paged) && !atomic_load(&s_page_shown)) {
         return ev;
     }
     /* Buttons with a press and a release edge. */
@@ -433,7 +507,8 @@ unsigned muse_app_view_buttons(unsigned ev)
 
 bool muse_app_view_power(void)
 {
-    if (!atomic_load(&s_open)) {
+    /* LOCAL ADDITION: the power key doesn't close the page's app. */
+    if (!atomic_load(&s_open) || atomic_load(&s_paged)) {
         return false;
     }
     if (s_cbs.exit) {

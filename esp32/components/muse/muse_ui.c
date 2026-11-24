@@ -145,6 +145,13 @@ static bool s_note_listening;   /* a toggled note is recording: keep its face up
  * read from any task (single word, benign if briefly stale). */
 static volatile bool s_face_active = true;
 static lv_obj_t *s_face;
+/* LOCAL ADDITION (not in the upstream SDK): a page between the face and
+ * Settings that hosts one installed app (muse_app_view.h). */
+#if CONFIG_MUSE_APP_VIEW && !CONFIG_MUSE_LATEST_REPLY
+#define APP_PAGE 1
+static lv_obj_t *s_app_page;        /* NULL: no such page (Run apps is off) */
+static bool s_app_page_started;     /* its app was started once, ahead of its first showing */
+#endif
 
 static void update_tileview_swipe(void)
 {
@@ -164,6 +171,9 @@ static void tile_changed_cb(lv_event_t *e)
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
     muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+#endif
+#ifdef APP_PAGE
+    muse_app_view_page_shown(s_app_page && lv_tileview_get_tile_active(tv) == s_app_page);
 #endif
 }
 
@@ -189,12 +199,14 @@ bool muse_ui_volume_swiping(void)
     return s_volume_swiping;
 }
 static lv_obj_t *s_settings;
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || defined(APP_PAGE)
 #define PAGE_DOTS 3
 #else
 #define PAGE_DOTS 2
 #endif
 static lv_obj_t *s_dots[PAGE_DOTS];
+static int s_page_dots = PAGE_DOTS;   /* how many pages there are (the app's page only exists with Run apps on) */
+static int s_settings_col = 1;        /* the Settings tile's column in the page strip */
 static lv_obj_t *s_wifi_icon;
 static lv_obj_t *s_ble_icon;
 static lv_obj_t *s_cover;
@@ -1520,13 +1532,29 @@ static void build_screen(void)
          * shows as a different-coloured square around the character. */
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
-        s_settings = lv_tileview_add_tile(s_tv,
 #if CONFIG_MUSE_LATEST_REPLY
-            2,
-#else
-            1,
+        s_settings_col = 2;
 #endif
-            0, LV_DIR_LEFT);
+#ifdef APP_PAGE
+        if (muse_settings_apps_on()) {
+            /* LOCAL ADDITION: the app's page. Its app is built over this
+             * placeholder, which shows only while the app isn't running. */
+            s_app_page = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
+            lv_obj_set_scrollbar_mode(s_app_page, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_remove_flag(s_app_page, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_bg_color(s_app_page, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(s_app_page, LV_OPA_COVER, 0);
+            lv_obj_t *wait = lv_label_create(s_app_page);
+            lv_label_set_text(wait, "Timer isn't running.\nSwipe away and back\nto start it.");
+            lv_obj_set_style_text_color(wait, lv_color_hex(COLOR_DIM), 0);
+            lv_obj_set_style_text_align(wait, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_center(wait);
+            muse_app_view_set_page(s_app_page);
+            s_settings_col = 2;
+        }
+#endif
+        s_page_dots = s_settings_col + 1;
+        s_settings = lv_tileview_add_tile(s_tv, s_settings_col, 0, LV_DIR_LEFT);
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
         lv_obj_add_event_cb(s_tv, tile_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
         face = s_face;
@@ -1916,7 +1944,7 @@ static void build_overlays(void)
     }
 
     /* Page dots. */
-    for (int i = 0; i < PAGE_DOTS && s_tv; i++) {
+    for (int i = 0; i < s_page_dots && s_tv; i++) {
         lv_obj_t *d = lv_obj_create(scr);
         lv_obj_remove_style_all(d);
         lv_obj_set_size(d, 8, 8);
@@ -1924,7 +1952,7 @@ static void build_overlays(void)
         lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
         muse_theme_set_style_bg_color(d, lv_color_hex(COLOR_DOT_OFF), 0);
         lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_align(d, LV_ALIGN_BOTTOM_MID, (2 * i - (PAGE_DOTS - 1)) * 8, -14);
+        lv_obj_align(d, LV_ALIGN_BOTTOM_MID, (2 * i - (s_page_dots - 1)) * 8, -14);
         s_dots[i] = d;
     }
 
@@ -2135,12 +2163,25 @@ static void update_chrome(float now)
         bool hide_dots = page && subpage;
 #if CONFIG_MUSE_LATEST_REPLY
         int selected = page ? 2 : lv_tileview_get_tile_active(s_tv) == s_face ? 1 : 0;
+#elif defined(APP_PAGE)
+        /* LOCAL ADDITION: the app's page. */
+        bool app_page = s_app_page && lv_tileview_get_tile_active(s_tv) == s_app_page;
+        int selected = page ? s_settings_col : app_page ? 1 : 0;
+        hide_dots = hide_dots || app_page;   /* the app has its whole page */
+        muse_app_view_page_shown(app_page);
+        if (muse_app_view_page_exited()) {
+            lv_tileview_set_tile(s_tv, s_face, LV_ANIM_ON);   /* its app closed: back to the face */
+        }
+        if (s_app_page && !s_app_page_started && now > 4.0f) {
+            s_app_page_started = true;   /* so the first swipe finds it already there */
+            muse_app_view_page_start();
+        }
 #else
         int selected = page;
 #endif
         int shown = selected * 2 + subpage;
         if (shown != s_shown_page) {
-            for (int i = 0; i < PAGE_DOTS; i++) {
+            for (int i = 0; i < s_page_dots; i++) {
                 muse_theme_set_style_bg_color(s_dots[i], lv_color_hex(i == selected ? COLOR_ACCENT : COLOR_DOT_OFF), 0);
                 lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, hide_dots);
             }
@@ -2149,7 +2190,8 @@ static void update_chrome(float now)
 #if CONFIG_MUSE_LATEST_REPLY
         muse_settings_ui_tick(page);
 #else
-        muse_settings_ui_tick(lv_obj_get_scroll_x(s_tv) > 0);
+        /* Settings is in view once the strip has scrolled past the page before it. */
+        muse_settings_ui_tick(lv_obj_get_scroll_x(s_tv) > (s_settings_col - 1) * s_w);
 #endif
     }
 
