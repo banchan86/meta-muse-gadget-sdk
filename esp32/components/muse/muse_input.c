@@ -141,6 +141,26 @@ void muse_input_clear_call_pending(uint32_t mark)
     }
 }
 static bool s_cpu_low;      /* display stopped and the CPU allowed to sleep */
+/*
+ * LOCAL ADDITION (not in the upstream SDK), on the Waveshare S3 2.06 only:
+ * awake on battery, the chip's clock may fall to AWAKE_MIN_MHZ while nothing
+ * needs it faster. Upstream holds it at full speed whenever the screen is on.
+ * A core with work to do still runs at full speed, and Wi-Fi, the display's
+ * SPI and the codecs still hold it at 80 MHz while they are busy (their
+ * drivers' own power locks); only waiting gets slower. There is no light
+ * sleep with the screen on: that stays as it was. Not with a USB host
+ * attached, for the reason update_power() gives, so on the bench the watch
+ * behaves as before; ">power" prints how long the low clock has been allowed.
+ * 0 turns this off; 80 is a higher floor that saves about half as much.
+ */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+#define AWAKE_MIN_MHZ CONFIG_XTAL_FREQ
+#else
+#define AWAKE_MIN_MHZ 0
+#endif
+static bool s_cpu_slow;         /* awake, with the clock allowed down to AWAKE_MIN_MHZ */
+static int64_t s_slow_since_us; /* when that began */
+static int64_t s_slow_total_us; /* how long it has been so since boot, not counting now */
 static volatile bool s_power_off_requested;
 static volatile bool s_restart_requested;
 static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention memory */
@@ -516,12 +536,16 @@ static void check_sleep(void)
     }
 }
 
-static void set_cpu_low(bool low)
+/* low: the display is stopped; the clock may fall to the crystal's and the
+ * chip may light-sleep. slow (LOCAL ADDITION): awake, the clock may fall to
+ * AWAKE_MIN_MHZ, without light sleep. */
+static void set_cpu_low(bool low, bool slow)
 {
 #if CONFIG_PM_ENABLE
     esp_pm_config_t pm = {
         .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
-        .min_freq_mhz = low ? CONFIG_XTAL_FREQ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = low ? CONFIG_XTAL_FREQ
+                        : slow && AWAKE_MIN_MHZ ? AWAKE_MIN_MHZ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
         .light_sleep_enable = low,
     };
     if (s_cpu_pd) {
@@ -544,6 +568,7 @@ static void set_cpu_low(bool low)
     }
 #else
     (void)low;
+    (void)slow;
 #endif
 }
 
@@ -606,22 +631,35 @@ static bool update_power(void)
     pause = pause && !muse_mirror_connected();
 #endif
     bool want_low = pause && !muse_console_host();
-    if (pause == paused && want_low == s_cpu_low) {
+    /* LOCAL ADDITION: awake on battery, a lower clock while idle (AWAKE_MIN_MHZ). */
+    bool want_slow = AWAKE_MIN_MHZ && !want_low && !pause && muse_state_on_battery() && !muse_console_host()
+                     && !muse_voice_in_call();
+    if (pause == paused && want_low == s_cpu_low && want_slow == s_cpu_slow) {
         return paused;
     }
     if (pause && !paused) {
         muse_board->display_pause(true);
     }
-    if (want_low != s_cpu_low) {
-        set_cpu_low(want_low);
+    if (want_low != s_cpu_low || want_slow != s_cpu_slow) {
+        set_cpu_low(want_low, want_slow);
     }
     if (!pause && paused) {
         muse_board->display_pause(false);
     }
     paused = pause;
     s_cpu_low = want_low;
+    if (want_slow != s_cpu_slow) {
+        int64_t now_us = esp_timer_get_time();
+        if (want_slow) {
+            s_slow_since_us = now_us;
+        } else {
+            s_slow_total_us += now_us - s_slow_since_us;
+        }
+        s_cpu_slow = want_slow;
+    }
     ESP_LOGI(TAG, "%s", s_cpu_low ? "low power: display paused"
                         : paused  ? "display paused (USB host: CPU at full speed)"
+                        : s_cpu_slow ? "awake: the clock may idle low"
                                   : "full power");
     return paused;
 }
@@ -1026,6 +1064,11 @@ static bool console_command(char *line, bool whole)
             printf("@power %s\n", json);
             free(json);
         }
+        /* LOCAL ADDITION: how long, since boot, the clock was allowed to idle low while awake. */
+        printf("@clock {\"awake_min_mhz\":%d,\"allowed_now\":%s,\"allowed_s\":%lld,\"uptime_s\":%lld}\n",
+               AWAKE_MIN_MHZ, s_cpu_slow ? "true" : "false",
+               (long long)((s_slow_total_us + (s_cpu_slow ? esp_timer_get_time() - s_slow_since_us : 0)) / 1000000),
+               (long long)(esp_timer_get_time() / 1000000));
         fflush(stdout);
         return true;
     }
