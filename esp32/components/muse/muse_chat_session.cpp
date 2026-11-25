@@ -2198,15 +2198,47 @@ static void tts_end(stream_t *s, bool ok)
     }
 }
 
+/*
+ * LOCAL ADDITION (not in the upstream SDK), on the Waveshare S3 2.06 only: in
+ * place of the silence a shown message is paced with, a made-up voice, one
+ * blip a letter in step with the caption (muse_babble.h). It speaks for the
+ * first BABBLE_MAX_S seconds of a reply, then the rest is shown in silence as
+ * before. The speaker's switch and volume apply as to any sound.
+ */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+#include "muse_babble.h"
+#define BABBLE_MAX_S 5      /* 0: replies are silent again */
+#else
+#define BABBLE_MAX_S 0
+#endif
+
 /* Speaker off: queues the shown message's silence while the reply buffer has room. */
 static void pace_silently(void)
 {
     static const int16_t zeros[256] = {};
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     uint32_t end = m.pcm_start + m.pcm_frames + TEXT_HOLD_S * MIC_RATE;
+#if BABBLE_MAX_S
+    /* The voice stops BABBLE_MAX_S into the reply, however many messages it has. */
+    static int16_t voice[256];
+    const char *said = s_turn.texts ? s_turn.texts + s_turn.tts_msg * TEXT_MAX : nullptr;
+    size_t said_len = said ? CAPTION_LEN(said) : 0;
+    uint32_t voice_end = (uint32_t)BABBLE_MAX_S * MIC_RATE;
+    uint32_t voice_limit = voice_end > m.pcm_start ? voice_end - m.pcm_start : 0;
+    bool speak = said_len && voice_limit && muse_settings_speaker_on() && muse_settings_volume() > 0;
+#endif
     while (s_turn.pcm_out < end && xStreamBufferSpacesAvailable(s_out) >= sizeof(zeros)) {
         uint32_t n = end - s_turn.pcm_out < 256 ? end - s_turn.pcm_out : 256;
-        xStreamBufferSend(s_out, zeros, n * sizeof(int16_t), 0);
+        const int16_t *pcm = zeros;
+#if BABBLE_MAX_S
+        /* A blip that started just before the limit still rings out past it. */
+        if (speak && s_turn.pcm_out - m.pcm_start < voice_limit + MIC_RATE / 4) {
+            muse_babble_fill(said, said_len, MIC_RATE, MIC_RATE / TEXT_CHARS_PER_S, voice_limit,
+                             s_turn.pcm_out - m.pcm_start, voice, n);
+            pcm = voice;
+        }
+#endif
+        xStreamBufferSend(s_out, pcm, n * sizeof(int16_t), 0);
         s_turn.pcm_out += n;
     }
     if (s_turn.pcm_out >= end) {
