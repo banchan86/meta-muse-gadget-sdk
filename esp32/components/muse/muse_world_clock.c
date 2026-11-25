@@ -243,6 +243,16 @@ void muse_world_clock_build(lv_obj_t *tile, int w, int h)
     muse_world_clock_tick();
 }
 
+bool muse_world_clock_home_now(muse_wc_local_t *out)
+{
+    int64_t now = (int64_t)time(NULL);
+    if (now <= CLOCK_SET_S) {
+        return false;
+    }
+    muse_wc_local(now, &ZONES[HOME].zone, out);
+    return true;
+}
+
 void muse_world_clock_tick(void)
 {
     if (!s_built) return;

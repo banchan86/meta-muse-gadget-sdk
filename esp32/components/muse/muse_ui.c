@@ -157,6 +157,12 @@ static bool s_app_page_started;     /* its app was started once, ahead of its fi
 /* LOCAL ADDITION (not in the upstream SDK): the world clock's page, the one
  * before Settings (muse_world_clock.h). */
 static lv_obj_t *s_clock_page;      /* NULL: no such page (the screen is too small for it) */
+/* LOCAL ADDITION: the time and date under Muse while idle with nothing to
+ * say, where captions go; a caption, a note or a reply takes the place back.
+ * In the home zone of the world clock (muse_world_clock.c). */
+static lv_obj_t *s_idle_clock;      /* one line: the date, then the time */
+static int s_idle_clock_y;          /* the line's middle, from the screen's centre */
+static int s_idle_clock_shown = -2; /* the minute on screen; -1: hidden */
 #endif
 
 static void update_tileview_swipe(void)
@@ -1790,6 +1796,14 @@ static void build_screen(void)
     lv_obj_set_style_text_line_space(s_caption_lbl, CAPTION_LINE_SPACE, 0);
     lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_caption_lbl, LV_ALIGN_CENTER, 0, cap_top + cap_h / 2);
+#ifdef MUSE_WORLD_CLOCK
+    /* LOCAL ADDITION: the idle clock, in the caption's place; update_idle_clock() places and shows it. */
+    s_idle_clock = make_label(face, &lv_font_montserrat_28, COLOR_CAPTION);
+    lv_obj_add_flag(s_idle_clock, LV_OBJ_FLAG_HIDDEN);
+    /* A little below the caption's top: at its widest the line reaches nearly
+     * to the right edge, where the lower button's icon sits just above. */
+    s_idle_clock_y = cap_top + 14 + lv_font_get_line_height(&lv_font_montserrat_28) / 2;
+#endif
 
     /* Chunky level meter. */
     int span = METER_SEGS * (METER_SEG_PX + METER_GAP_PX) - METER_GAP_PX;
@@ -2417,6 +2431,37 @@ static void set_full_reply(bool on)
 }
 #endif
 
+#ifdef MUSE_WORLD_CLOCK
+/* LOCAL ADDITION: the idle clock. Redrawn when the minute changes, and moved a
+ * pixel or two with it, so no pixel shows the same thing for hours (an AMOLED
+ * left on all day can keep a faint ghost of what never moves). */
+static void update_idle_clock(bool show)
+{
+    static const char *const DAYS[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char *const MONTHS[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    if (!s_idle_clock) {
+        return;
+    }
+    muse_wc_local_t t = { 0 };
+    show = show && muse_world_clock_home_now(&t);
+    int minute = show ? (t.day * 24 + t.hour) * 60 + t.minute : -1;
+    if (minute == s_idle_clock_shown) {
+        return;
+    }
+    s_idle_clock_shown = minute;
+    lv_obj_set_flag(s_idle_clock, LV_OBJ_FLAG_HIDDEN, !show);
+    if (!show) {
+        return;
+    }
+    char text[40];
+    snprintf(text, sizeof(text), "%s, %s %d  %d:%02d %s", DAYS[t.weekday], MONTHS[t.month - 1], t.day,
+             t.hour % 12 ? t.hour % 12 : 12, t.minute, t.hour < 12 ? "AM" : "PM");
+    lv_label_set_text(s_idle_clock, text);
+    lv_obj_align(s_idle_clock, LV_ALIGN_CENTER, t.minute % 5 - 2, s_idle_clock_y + t.minute / 5 % 3 - 1);
+}
+#endif
+
 static void update_status(muse_mode_t mode, float now)
 {
     uint32_t accent = muse_pixel_accent(mode);
@@ -2616,6 +2661,10 @@ static void update_status(muse_mode_t mode, float now)
         s_caption_shown = shown[0] != '\0';
 #endif
     }
+#ifdef MUSE_WORLD_CLOCK
+    /* LOCAL ADDITION: idle and nothing to say: the time and date where the caption would be. */
+    update_idle_clock(mode == MUSE_MODE_IDLE && !shown[0] && answer < 0);
+#endif
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     if (s_small && !s_long) {
         apply_text_size();

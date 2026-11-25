@@ -19,11 +19,12 @@
 #include <stdbool.h>
 #include "sdkconfig.h"
 #include "lvgl.h"
+#include "muse_world_clock_time.h"
 
 /* It needs the 48 px digits, which the apps build has, and its place in the
  * page strip, which the latest-reply page's boards use differently. */
-#if LV_FONT_MONTSERRAT_48 && LV_FONT_MONTSERRAT_20 && LV_FONT_MONTSERRAT_16 && LV_FONT_MONTSERRAT_14 && \
-    !CONFIG_MUSE_LATEST_REPLY
+#if LV_FONT_MONTSERRAT_48 && LV_FONT_MONTSERRAT_28 && LV_FONT_MONTSERRAT_20 && LV_FONT_MONTSERRAT_16 && \
+    LV_FONT_MONTSERRAT_14 && !CONFIG_MUSE_LATEST_REPLY
 #define MUSE_WORLD_CLOCK 1
 
 /* The UI, when it builds its pages (LVGL's task): builds the rows in tile,
@@ -32,4 +33,7 @@ void muse_world_clock_build(lv_obj_t *tile, int w, int h);
 /* The UI (LVGL's task), a few times a second: redraws the rows when the
  * minute changes, and starts the network clock once Wi-Fi is up. */
 void muse_world_clock_tick(void);
+/* The date and time now in the home zone (the page's HOME row), for the
+ * face's idle clock. False until the clock has been set from the network. */
+bool muse_world_clock_home_now(muse_wc_local_t *out);
 #endif
