@@ -829,6 +829,55 @@ static const char *not_ready_reason(void)
 static volatile bool s_resting;
 
 /*
+ * LOCAL ADDITION (not in the upstream SDK), on the Waveshare S3 2.06 only:
+ * awake, the codecs are on only while something uses them. Upstream keeps
+ * them open whenever the gadget is awake and reads the microphone every 20 ms
+ * for the pre-roll, which holds the ADC, DAC, amp and I2S on for as long as
+ * the screen is. Here they open for a press, a reply, a tone (the apps'
+ * speaker device), the Sound page's mic meter and the test sounds, stay open
+ * IDLE_AUDIO_LINGER_US after the last of those, and close again. The cost: a
+ * note that starts with the codecs closed has no pre-roll and loses the time
+ * they take to open, which the log gives ("audio on").
+ */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+#define IDLE_AUDIO_OFF 1
+#else
+#define IDLE_AUDIO_OFF 0
+#endif
+#if IDLE_AUDIO_OFF
+#define IDLE_AUDIO_LINGER_US (15 * 1000000LL)   /* a follow-up press within this starts at once, with pre-roll */
+#define IDLE_AUDIO_POLL_MS 100                  /* closed, how often the loop looks for other users */
+static atomic_bool s_audio_off;                 /* closed by this policy (or by resting) */
+static atomic_bool s_audio_request;             /* another task wants the speaker */
+static int64_t s_audio_until_us;                /* open until then; only the voice task uses it */
+static bool s_audio_used;                       /* the last pass of the loop was a turn, not idling */
+
+static void audio_keep(void)
+{
+    s_audio_until_us = esp_timer_get_time() + IDLE_AUDIO_LINGER_US;
+}
+
+static void idle_audio(bool on)
+{
+    if (on != atomic_load(&s_audio_off)) {
+        return;   /* as asked already */
+    }
+    int64_t t0 = esp_timer_get_time();
+    muse_audio_power(on);
+    atomic_store(&s_audio_off, !on);
+    if (on) {
+        pre_reset();   /* nothing captured before belongs to what comes now */
+        ESP_LOGI(TAG, "audio on: codecs opened in %d ms", (int)((esp_timer_get_time() - t0) / 1000));
+    } else {
+        ESP_LOGI(TAG, "audio off: nothing is using it");
+    }
+}
+#define AUDIO_USED() (s_audio_used = true)
+#else
+#define AUDIO_USED() ((void)0)
+#endif
+
+/*
  * Asleep on battery with nothing to do: power the codecs down (the loop rests
  * Wi-Fi alongside). They come back within one wait on waking, and a talk press
  * that woke Muse is kept for the loop (a note may follow). On USB power
@@ -840,7 +889,13 @@ static void set_resting(bool rest)
         return;
     }
     s_resting = rest;
+#if IDLE_AUDIO_OFF
+    if (rest) {
+        idle_audio(false);   /* LOCAL ADDITION: waking leaves them closed until something uses them */
+    }
+#else
     muse_audio_power(!rest);
+#endif
     muse_hatch_set_resting(rest);
     if (rest) {
         /* Presses from before sleeping are stale, but not one that just woke Muse. */
@@ -855,7 +910,8 @@ static void set_resting(bool rest)
     } else {
         pre_reset();
     }
-    ESP_LOGI(TAG, "%s", rest ? "resting: codecs off, Wi-Fi modem sleep" : "awake: codecs on");
+    ESP_LOGI(TAG, "%s", rest ? "resting: codecs off, Wi-Fi modem sleep"
+                             : IDLE_AUDIO_OFF ? "awake: codecs on when used" : "awake: codecs on");
 }
 
 /* The Watcher's input layer already distinguishes wheel clicks from holds.
@@ -1717,6 +1773,13 @@ static void voice_task(void *arg)
     muse_audio_selftest();
     for (;;) {
         bool wake = false;
+#if IDLE_AUDIO_OFF
+        /* LOCAL ADDITION: a turn just ended, or goes on: the linger starts now. */
+        if (s_audio_used || pending_down) {
+            audio_keep();
+        }
+        s_audio_used = false;
+#endif
         /* This press came from the wake word glue. One that interrupted a
          * reply (pending_down) keeps that: it is a voice note, not a call. */
         bool synthetic = pending_down && s_press_synthetic;
@@ -1733,6 +1796,10 @@ static void voice_task(void *arg)
              * without backing off, so retrying before it's read would spin. */
             if (held_due() && !press_waiting()) {
                 set_resting(false);   /* full power while it goes, even asleep */
+#if IDLE_AUDIO_OFF
+                idle_audio(true);     /* LOCAL ADDITION: its reply plays */
+#endif
+                AUDIO_USED();
                 muse_wifi_power(MUSE_WIFI_FULL);
                 pending_down = send_held(asleep);
                 pre_reset();
@@ -1754,6 +1821,18 @@ static void voice_task(void *arg)
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                 continue;
             }
+#if IDLE_AUDIO_OFF
+            {
+                /* LOCAL ADDITION: open for whatever uses the codecs now, and
+                 * for IDLE_AUDIO_LINGER_US after; otherwise closed. */
+                muse_input_event_t waiting;
+                if (s_chirp || s_mp3test || s_loopback || s_monitor || muse_wakeword_enabled() ||
+                    atomic_exchange(&s_audio_request, false) || xQueuePeek(s_queue, &waiting, 0) == pdTRUE) {
+                    audio_keep();
+                }
+                idle_audio(esp_timer_get_time() < s_audio_until_us);
+            }
+#endif
             if (s_chirp) {
                 s_chirp = false;
                 muse_wakeword_set_playback(true);
@@ -1785,6 +1864,10 @@ static void voice_task(void *arg)
             if (xQueuePeek(s_queue, &next, 0) != pdTRUE && muse_hatch_incoming()) {
                 /* Muse took long and has the answer now: light the screen, say it. */
                 bool delivered;
+#if IDLE_AUDIO_OFF
+                idle_audio(true);   /* LOCAL ADDITION: the answer is spoken */
+#endif
+                AUDIO_USED();
                 muse_state_set_asleep(false);
                 muse_wifi_power(MUSE_WIFI_FULL);
                 pending_down = hatch_reply(&delivered, "MUSE HAS AN ANSWER");   /* a late reply: no note to send */
@@ -1795,6 +1878,15 @@ static void voice_task(void *arg)
                 }
                 continue;
             }
+#if IDLE_AUDIO_OFF
+            if (atomic_load(&s_audio_off)) {
+                /* LOCAL ADDITION: nothing to read. Wait for a press instead,
+                 * which also paces the loop; the next pass opens the codecs
+                 * for it. */
+                xQueuePeek(s_queue, &next, pdMS_TO_TICKS(IDLE_AUDIO_POLL_MS));
+                continue;
+            }
+#endif
             /* The 20 ms read paces this loop. */
             idle_capture();
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
@@ -1815,6 +1907,7 @@ static void voice_task(void *arg)
             wake = ev.wake;
             synthetic = ev_synthetic(&ev);
         }
+        AUDIO_USED();   /* LOCAL ADDITION: from here on this pass is a turn */
         bool ptt = muse_voice_ptt_enabled();
         if (wake && ptt && !ptt_held_on_waking()) {
             /* A tap: it only woke Muse. A press posted since keeps its own mark. */
@@ -1994,6 +2087,24 @@ void muse_voice_request_mp3test(void)
 bool muse_voice_resting(void)
 {
     return s_resting;
+}
+
+/* LOCAL ADDITION: see muse_voice.h. */
+void muse_voice_audio_request(void)
+{
+#if IDLE_AUDIO_OFF
+    atomic_store(&s_audio_request, true);
+#endif
+}
+
+bool muse_voice_audio_ready(void)
+{
+#if IDLE_AUDIO_OFF
+    if (atomic_load(&s_audio_off)) {
+        return false;
+    }
+#endif
+    return !s_resting;
 }
 
 bool muse_voice_notes_waiting(void)

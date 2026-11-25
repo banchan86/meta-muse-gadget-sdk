@@ -82,6 +82,15 @@ void muse_voice_request_mp3test(void);
 /* Asleep with nothing to play: codecs off, Wi-Fi dozing. */
 bool muse_voice_resting(void);
 
+/* LOCAL ADDITION (not in the upstream SDK): on the Waveshare S3 2.06 the
+ * codecs are closed while nothing uses them, even awake (IDLE_AUDIO_OFF in
+ * muse_voice.c). Another task that wants to play something asks with
+ * request(), from any task, and waits until ready() before it writes; the
+ * codecs then stay open a while after. On other boards ready() is just "not
+ * resting" and request() does nothing. */
+void muse_voice_audio_request(void);
+bool muse_voice_audio_ready(void);
+
 /* Reply audio has drained: use a quiet avatar pose, retaining reply status,
  * captions and progress. False again as soon as more audio plays. */
 bool muse_voice_reply_waiting(void);

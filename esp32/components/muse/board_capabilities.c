@@ -100,6 +100,12 @@ static void tone_task(void *arg)
         const float step = 2.0f * (float)M_PI * t.hz / MUSE_AUDIO_RATE;
         const float amp = 12000.0f * t.volume / 100.0f;
         float phase = 0;
+        /* LOCAL ADDITION: the codecs may be closed while nothing uses them
+         * (muse_voice.h). Ask for them and give them a moment to open. */
+        muse_voice_audio_request();
+        for (int waited = 0; !muse_voice_audio_ready() && waited < 800; waited += 20) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
         for (int done = 0; done < total && !speaker_busy();) {
             int n = total - done < MUSE_AUDIO_CHUNK ? total - done : MUSE_AUDIO_CHUNK;
             for (int i = 0; i < n; i++) {
@@ -127,6 +133,7 @@ static int speaker_call(const capability_t *dev, int action, const float *params
         return -1;
     }
     tone_t t = { .hz = (uint16_t)params[0], .ms = (uint16_t)params[1], .volume = n_params > 2 ? (uint8_t)params[2] : 100 };
+    muse_voice_audio_request();   /* LOCAL ADDITION: so they are opening while the tone waits its turn */
     return xQueueSend(s_tones, &t, 0) == pdTRUE ? 0 : -1;
 }
 
