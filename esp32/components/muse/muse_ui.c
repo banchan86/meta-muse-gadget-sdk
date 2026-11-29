@@ -161,6 +161,33 @@ static lv_obj_t *s_clock_page;      /* NULL: no such page (the screen is too sma
  * say, where captions go; a caption, a note or a reply takes the place back.
  * In the home zone of the world clock (muse_world_clock.c). */
 static lv_obj_t *s_idle_clock;      /* one line: the date, then the time */
+/*
+ * LOCAL ADDITION (not in the upstream SDK), on the Waveshare S3 2.06 only:
+ * while the face is still, the UI works more slowly. Upstream runs its frame
+ * every frame_ms (25 times a second here) and LVGL reads the touch panel every
+ * LV_DEF_REFR_PERIOD (66 times a second) whether or not anything moves, which
+ * is most of what the screen's tasks do with the avatar at rest. Still means:
+ * the face showing with nothing over it, idle, the avatar holding between
+ * plays of its idle clip (muse_pixel_resting), and no touch for IDLE_AFTER_MS.
+ * Then the frame comes every IDLE_FRAME_MS and the panel is read every
+ * IDLE_TOUCH_MS. A touch brings both straight back, and so does a press of
+ * the talk button (muse_ui_nudge, from the input task); anything else that
+ * ends the stillness, such as the idle clip's next play, does within one slow
+ * frame. IDLE_FRAME_MS must stay under 250: the avatar's clock takes a longer
+ * gap for a pause in drawing.
+ */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+#define IDLE_SLOW 1
+#define IDLE_FRAME_MS 200
+#define IDLE_TOUCH_MS 50
+#define IDLE_AFTER_MS 3000
+static lv_timer_t *s_frame_timer;
+static bool s_idle_slow;                        /* the timers are slowed now */
+static volatile bool s_idle_slow_allowed = true;/* muse_ui_set_idle_slow(): off for a comparison */
+static bool s_face_drawn;                       /* this frame got as far as drawing the face */
+static TaskHandle_t s_ui_task;                  /* LVGL's task, to wake it out of its wait */
+bool muse_pixel_resting(void) __attribute__((weak));
+#endif
 static int s_idle_clock_y;          /* the line's middle, from the screen's centre */
 static int s_idle_clock_shown = -2; /* the minute on screen; -1: hidden */
 #endif
@@ -2729,7 +2756,90 @@ void muse_ui_request_snapshot(void)
 /* A legacy custom C renderer can keep its original four-function API. */
 __attribute__((weak)) void muse_pixel_set_background(uint32_t rgb) {(void)rgb;}
 
+#ifdef IDLE_SLOW
+/* LOCAL ADDITION: see IDLE_SLOW. */
+static void set_idle_slow(bool slow)
+{
+    if (slow == s_idle_slow || !s_frame_timer) {
+        return;
+    }
+    s_idle_slow = slow;
+    lv_timer_set_period(s_frame_timer, slow ? IDLE_FRAME_MS : (uint32_t)muse_board->frame_ms);
+    lv_timer_t *read = s_indev ? lv_indev_get_read_timer(s_indev) : NULL;
+    if (read) {
+        lv_timer_set_period(read, slow ? IDLE_TOUCH_MS : LV_DEF_REFR_PERIOD);
+    }
+}
+
+/* A touch: back to full speed at once, and a frame now rather than up to
+ * IDLE_FRAME_MS from now. */
+static void on_touch_wake(lv_event_t *e)
+{
+    (void)e;
+    if (s_idle_slow) {
+        set_idle_slow(false);
+        lv_timer_ready(s_frame_timer);
+    }
+}
+
+void muse_ui_set_idle_slow(bool allowed)
+{
+    s_idle_slow_allowed = allowed;
+}
+
+/* From another task: something is about to change on screen (the talk button
+ * went down). Full speed now, a frame now, and no slowing again for
+ * IDLE_AFTER_MS: the press reaches the screen as a change of mode only once
+ * the voice task has acted on it, which can be a tenth of a second later. */
+void muse_ui_nudge(void)
+{
+    if (!s_idle_slow || !s_frame_timer || !muse_board->display_lock) {
+        return;
+    }
+    if (!muse_board->display_lock(20)) {
+        return;   /* LVGL is busy: it is awake, and the next slow frame will do */
+    }
+    lv_display_trigger_activity(NULL);
+    set_idle_slow(false);
+    lv_timer_ready(s_frame_timer);
+    muse_board->display_unlock();
+    if (s_ui_task) {
+        xTaskNotifyGive(s_ui_task);
+    }
+}
+#else
+void muse_ui_set_idle_slow(bool allowed)
+{
+    (void)allowed;
+}
+
+void muse_ui_nudge(void)
+{
+}
+#endif
+
+static void frame_body(lv_timer_t *timer);
+
 static void frame_tick(lv_timer_t *timer)
+{
+#ifdef IDLE_SLOW
+    s_face_drawn = false;
+    if (!s_ui_task) {
+        s_ui_task = xTaskGetCurrentTaskHandle();
+    }
+#endif
+    frame_body(timer);
+#ifdef IDLE_SLOW
+    set_idle_slow(s_idle_slow_allowed && s_face_drawn && muse_state_mode(NULL) == MUSE_MODE_IDLE
+                  && muse_pixel_resting && muse_pixel_resting()
+                  && lv_display_get_inactive_time(NULL) > IDLE_AFTER_MS
+                  && muse_state_happiness() < 0.01f && s_level < 0.01f
+                  && lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)
+                  && (!s_volume_hint || lv_obj_has_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN)));
+#endif
+}
+
+static void frame_body(lv_timer_t *timer)
 {
 #if CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_UI_THEME
     muse_avatar_theme_tick();
@@ -2821,6 +2931,9 @@ static void frame_tick(lv_timer_t *timer)
         return;
     }
 
+#ifdef IDLE_SLOW
+    s_face_drawn = true;   /* LOCAL ADDITION: nothing covers the face (frame_tick) */
+#endif
     /* Fast attack, slow release keeps the mouth and meter lively but readable. */
     float level = muse_state_level();
     /* The voice task can switch sources after this frame read its mode. */
@@ -2953,7 +3066,14 @@ esp_err_t muse_ui_start(void)
         muse_menu_build(lv_screen_active(), s_w, s_h);
     }
     build_overlays();
+#ifdef IDLE_SLOW
+    s_frame_timer = lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
+    if (s_indev) {
+        lv_indev_add_event_cb(s_indev, on_touch_wake, LV_EVENT_PRESSED, NULL);
+    }
+#else
     lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
+#endif
 #if CONFIG_MUSE_MIRROR
     lv_indev_t *mirror_pointer = muse_mirror_start(disp);
     if (mirror_pointer) lv_indev_add_event_cb(mirror_pointer, on_any_press, LV_EVENT_PRESSED, NULL);

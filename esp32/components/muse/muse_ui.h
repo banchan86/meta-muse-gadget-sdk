@@ -37,6 +37,16 @@ void muse_ui_app_brightness(int pct);
 
 /* From any task: the face tile is the currently visible tile. */
 bool muse_ui_face_active(void);
+
+/* LOCAL ADDITION (not in the upstream SDK): the UI slows its frame and touch
+ * timers while the face is still (IDLE_SLOW in muse_ui.c, Waveshare S3 2.06
+ * only). False keeps them at full speed, for comparing the two; any task may
+ * call it. On other boards it does nothing. */
+void muse_ui_set_idle_slow(bool allowed);
+/* LOCAL ADDITION: from any task, when something is about to change on screen
+ * (the talk button went down): the slowed UI goes back to full speed and runs
+ * a frame at once. Does nothing while the UI isn't slowed. */
+void muse_ui_nudge(void);
 /* From any task: a vertical volume drag owns the current touch (no hold PTT). */
 bool muse_ui_volume_swiping(void);
 

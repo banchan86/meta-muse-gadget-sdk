@@ -168,6 +168,14 @@ static int64_t s_slow_total_us; /* how long it has been so since boot, not count
 static int s_pm_err;            /* what the power manager last said to a change (0: accepted) */
 static bool s_slow_enabled = true;  /* ">clock.slow=0" turns the low idle clock off until the next restart */
 static int s_slow_alt_s;            /* ">clock.alt=N": on battery, off and on by turns every N seconds; 0: not */
+static int s_ui_alt_s;              /* ">ui.alt=N": the same for the UI's slow timers while the face is still */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+#define UI_IDLE_SLOW(on) muse_ui_set_idle_slow(on)   /* muse_ui.c; boards with another UI don't have it */
+#define UI_NUDGE() muse_ui_nudge()
+#else
+#define UI_IDLE_SLOW(on) ((void)(on))
+#define UI_NUDGE() ((void)0)
+#endif
 static volatile bool s_power_off_requested;
 static volatile bool s_restart_requested;
 static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention memory */
@@ -189,6 +197,9 @@ static void post(muse_ptt_t type, bool wake)
         } while (!mark);
         ev.mark = mark;
         atomic_store(&s_call_pending, mark);   /* before the send, so the speaker button sees it */
+    }
+    if (type == MUSE_PTT_DOWN) {
+        UI_NUDGE();   /* LOCAL ADDITION: a slowed UI shows what follows at once (muse_ui.h) */
     }
     ESP_LOGI(TAG, "PTT %s%s", type == MUSE_PTT_DOWN ? "down" : type == MUSE_PTT_UP ? "up" : "end call",
              wake ? " (waking)" : "");
@@ -776,7 +787,10 @@ static void stats_print_one(const char *what, task_total_t *t)
 
 static void stats_print(void)
 {
-    static const char *const NAMES[] = { "battery, full speed", "battery, low idle clock", "USB" };
+    /* What the two kinds of stretch are depends on which comparison is running. */
+    static const char *const CLOCK[] = { "battery, full speed", "battery, low idle clock", "USB" };
+    static const char *const UI[] = { "battery, UI at full rate", "battery, UI slow when still", "USB" };
+    const char *const *NAMES = s_ui_alt_s > 0 ? UI : CLOCK;
     for (int k = 0; k < 2; k++) {
         if (s_stats_kept[k] && s_stats_kept[k]->stretches) {
             stats_print_one(NAMES[k], s_stats_kept[k]);
@@ -815,11 +829,17 @@ static bool update_power(void)
         /* LOCAL ADDITION (diagnostic): the low idle clock on and off by turns. */
         s_slow_enabled = (esp_timer_get_time() / 1000000 / s_slow_alt_s) % 2 == 0;
     }
+    bool ui_slow = true;
+    if (s_ui_alt_s > 0) {
+        /* LOCAL ADDITION (diagnostic): the UI's slow timers on and off by turns. */
+        ui_slow = (esp_timer_get_time() / 1000000 / s_ui_alt_s) % 2 == 0;
+        UI_IDLE_SLOW(ui_slow);
+    }
     /* LOCAL ADDITION: awake on battery, a lower clock while idle (AWAKE_MIN_MHZ). */
     bool want_slow = AWAKE_MIN_MHZ && s_slow_enabled && !want_low && !pause && muse_state_on_battery()
                      && !muse_console_host() && !muse_voice_in_call();
 #ifdef TASK_STATS
-    stats_track(muse_state_on_battery() && !muse_console_host(), want_slow);
+    stats_track(muse_state_on_battery() && !muse_console_host(), s_ui_alt_s > 0 ? ui_slow : want_slow);
 #endif
     if (pause == paused && want_low == s_cpu_low && want_slow == s_cpu_slow) {
         return paused;
@@ -1243,8 +1263,25 @@ static bool console_command(char *line, bool whole)
         fflush(stdout);
         return true;
     }
+    if (!strncmp(line, "ui.alt=", 7)) {
+        int n = atoi(line + 7);
+        s_ui_alt_s = n > 0 && n <= 3600 ? n : 0;
+        s_slow_alt_s = 0;
+        s_slow_enabled = true;
+        if (!s_ui_alt_s) {
+            UI_IDLE_SLOW(true);
+        }
+#ifdef TASK_STATS
+        stats_clear();
+#endif
+        printf("@ui.alt %d\n", s_ui_alt_s);
+        fflush(stdout);
+        return true;
+    }
     if (!strncmp(line, "clock.alt=", 10)) {
         int n = atoi(line + 10);
+        s_ui_alt_s = 0;
+        UI_IDLE_SLOW(true);
         s_slow_alt_s = n > 0 && n <= 3600 ? n : 0;
         if (!s_slow_alt_s) {
             s_slow_enabled = true;
