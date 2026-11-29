@@ -154,6 +154,10 @@ static bool s_cpu_low;      /* display stopped and the CPU allowed to sleep */
  * 0 turns this off; 80 is a higher floor that saves about half as much.
  */
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
+/* 40, the crystal's own rate (CONFIG_XTAL_FREQ). Battery runs, screen on
+ * throughout: 0.50% a minute without this, 0.40% at 40, 0.45% at 80. At
+ * either floor the report shows about twice the time held at full speed as
+ * without; why isn't known, and the drain is what was measured. */
 #define AWAKE_MIN_MHZ CONFIG_XTAL_FREQ
 #else
 #define AWAKE_MIN_MHZ 0
@@ -161,6 +165,9 @@ static bool s_cpu_low;      /* display stopped and the CPU allowed to sleep */
 static bool s_cpu_slow;         /* awake, with the clock allowed down to AWAKE_MIN_MHZ */
 static int64_t s_slow_since_us; /* when that began */
 static int64_t s_slow_total_us; /* how long it has been so since boot, not counting now */
+static int s_pm_err;            /* what the power manager last said to a change (0: accepted) */
+static bool s_slow_enabled = true;  /* ">clock.slow=0" turns the low idle clock off until the next restart */
+static int s_slow_alt_s;            /* ">clock.alt=N": on battery, off and on by turns every N seconds; 0: not */
 static volatile bool s_power_off_requested;
 static volatile bool s_restart_requested;
 static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention memory */
@@ -559,6 +566,7 @@ static void set_cpu_low(bool low, bool slow)
         }
     }
     esp_err_t err = esp_pm_configure(&pm);
+    s_pm_err = (int)err;   /* LOCAL ADDITION: ">power" shows it; on battery there is no log to read */
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "power management: %s", esp_err_to_name(err));
     }
@@ -614,6 +622,178 @@ bool muse_input_cpu_pd(void)
 }
 
 /*
+ * LOCAL ADDITION (a diagnostic, not in the upstream SDK): where the two cores'
+ * time goes, task by task, over a stretch on battery. It needs FreeRTOS's run
+ * time stats built in (CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS and
+ * CONFIG_FREERTOS_USE_TRACE_FACILITY, off by default); without them none of
+ * this is compiled. The stats clock is the ESP timer, which keeps true time
+ * whatever the CPU's clock is doing, but it is 32 bits of microseconds, so a
+ * stretch must be shorter than 71 minutes to mean anything.
+ *
+ * A stretch is the time spent on battery with no USB host, either with the low
+ * idle clock allowed or without it. The stretches of each kind are added up,
+ * and ">power" prints both totals as "@tasks" lines beside the stretch now
+ * under way. Each task's share is in thousandths of the time; IDLE0 and IDLE1
+ * are the cores doing nothing. ">clock.alt=N" makes the watch switch the low
+ * idle clock off and on by itself every N seconds while on battery, and clears
+ * the totals, so one stretch off the cable compares the two under the same
+ * conditions; ">clock.alt=0" stops that. ">clock.slow=0" or "=1" sets it by
+ * hand.
+ */
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
+#define TASK_STATS 1
+#define TASK_STATS_MAX 48
+typedef struct {
+    uint32_t number;                        /* the task's own number: names can repeat */
+    uint32_t counter;                       /* its run time so far */
+    char name[configMAX_TASK_NAME_LEN];
+} task_mark_t;
+typedef struct {
+    uint32_t number;
+    char name[configMAX_TASK_NAME_LEN];
+    uint64_t us;
+} task_use_t;
+typedef struct {
+    task_use_t use[TASK_STATS_MAX];
+    int n;
+    int64_t us;                             /* how long, all its stretches together */
+    int stretches;
+} task_total_t;
+static task_mark_t *s_stats_mark;           /* every task's counter when the stretch under way began */
+static int s_stats_mark_n;
+static int64_t s_stats_mark_us;
+static task_total_t *s_stats_kept[2];       /* battery stretches added up: [0] full speed, [1] low idle clock */
+static int s_stats_state = -1;              /* the stretch under way: 0 or 1 as above, 2 on USB; -1 before the first */
+
+static int stats_mark(task_mark_t *out)
+{
+    UBaseType_t cap = uxTaskGetNumberOfTasks() + 8;
+    TaskStatus_t *st = heap_caps_malloc(cap * sizeof(*st), MUSE_BIG_CAPS);
+    if (!st) {
+        return 0;
+    }
+    UBaseType_t n = uxTaskGetSystemState(st, cap, NULL);
+    int k = 0;
+    for (UBaseType_t i = 0; i < n && k < TASK_STATS_MAX; i++, k++) {
+        out[k].number = (uint32_t)st[i].xTaskNumber;
+        out[k].counter = (uint32_t)st[i].ulRunTimeCounter;
+        strlcpy(out[k].name, st[i].pcTaskName, sizeof(out[k].name));
+    }
+    free(st);
+    return k;
+}
+
+/* Adds what each task has used since the mark to a total. */
+static void stats_add_since_mark(task_total_t *to)
+{
+    task_mark_t *now = heap_caps_malloc(TASK_STATS_MAX * sizeof(*now), MUSE_BIG_CAPS);
+    if (!now || !s_stats_mark) {
+        free(now);
+        return;
+    }
+    int n = stats_mark(now);
+    for (int i = 0; i < n; i++) {
+        uint32_t from = 0;                  /* a task made since the mark started from nothing */
+        for (int j = 0; j < s_stats_mark_n; j++) {
+            if (s_stats_mark[j].number == now[i].number) {
+                from = s_stats_mark[j].counter;
+                break;
+            }
+        }
+        int k = 0;
+        while (k < to->n && to->use[k].number != now[i].number) {
+            k++;
+        }
+        if (k == to->n) {
+            if (to->n == TASK_STATS_MAX) {
+                continue;
+            }
+            to->use[k] = (task_use_t){ .number = now[i].number };
+            strlcpy(to->use[k].name, now[i].name, sizeof(to->use[k].name));
+            to->n++;
+        }
+        to->use[k].us += (uint32_t)(now[i].counter - from);   /* 32-bit counters: the difference wraps rightly */
+    }
+    to->us += esp_timer_get_time() - s_stats_mark_us;
+    to->stretches++;
+    free(now);
+}
+
+static void stats_clear(void)
+{
+    for (int k = 0; k < 2; k++) {
+        if (s_stats_kept[k]) {
+            memset(s_stats_kept[k], 0, sizeof(*s_stats_kept[k]));
+        }
+    }
+}
+
+/* Called on every pass of the loop: closes a stretch when the state changes. */
+static void stats_track(bool battery, bool slow)
+{
+    int state = !battery ? 2 : slow ? 1 : 0;
+    if (state == s_stats_state) {
+        return;
+    }
+    if (!s_stats_mark) {
+        s_stats_mark = heap_caps_malloc(TASK_STATS_MAX * sizeof(*s_stats_mark), MUSE_BIG_CAPS);
+        if (!s_stats_mark) {
+            return;
+        }
+    }
+    if (s_stats_state == 0 || s_stats_state == 1) {
+        task_total_t **kept = &s_stats_kept[s_stats_state];
+        if (!*kept) {
+            *kept = heap_caps_calloc(1, sizeof(**kept), MUSE_BIG_CAPS);
+        }
+        if (*kept) {
+            stats_add_since_mark(*kept);
+        }
+    }
+    s_stats_mark_n = stats_mark(s_stats_mark);
+    s_stats_mark_us = esp_timer_get_time();
+    s_stats_state = state;
+}
+
+/* The sixteen largest, largest first. */
+static void stats_print_one(const char *what, task_total_t *t)
+{
+    printf("@tasks {\"stretch\":\"%s\",\"secs\":%lld,\"stretches\":%d,\"permille\":{", what,
+           (long long)(t->us / 1000000), t->stretches);
+    bool done[TASK_STATS_MAX] = { false };
+    for (int shown = 0; shown < 16 && shown < t->n && t->us > 0; shown++) {
+        int best = -1;
+        for (int i = 0; i < t->n; i++) {
+            if (!done[i] && (best < 0 || t->use[i].us > t->use[best].us)) {
+                best = i;
+            }
+        }
+        done[best] = true;
+        printf("%s\"%s\":%u", shown ? "," : "", t->use[best].name, (unsigned)(t->use[best].us * 1000 / (uint64_t)t->us));
+    }
+    printf("}}\n");
+}
+
+static void stats_print(void)
+{
+    static const char *const NAMES[] = { "battery, full speed", "battery, low idle clock", "USB" };
+    for (int k = 0; k < 2; k++) {
+        if (s_stats_kept[k] && s_stats_kept[k]->stretches) {
+            stats_print_one(NAMES[k], s_stats_kept[k]);
+        }
+    }
+    task_total_t *now = heap_caps_calloc(1, sizeof(*now), MUSE_BIG_CAPS);
+    if (now && s_stats_state >= 0) {
+        stats_add_since_mark(now);
+        char what[40];
+        snprintf(what, sizeof(what), "now: %s", NAMES[s_stats_state]);
+        stats_print_one(what, now);
+    }
+    free(now);
+}
+#endif
+
+/*
  * On battery with the screen dark and voice resting: stop the display and let
  * the CPU drop to the crystal clock and light-sleep between polls, or until a
  * button interrupts (wait_buttons). Returns true while the display is stopped.
@@ -631,9 +811,16 @@ static bool update_power(void)
     pause = pause && !muse_mirror_connected();
 #endif
     bool want_low = pause && !muse_console_host();
+    if (s_slow_alt_s > 0) {
+        /* LOCAL ADDITION (diagnostic): the low idle clock on and off by turns. */
+        s_slow_enabled = (esp_timer_get_time() / 1000000 / s_slow_alt_s) % 2 == 0;
+    }
     /* LOCAL ADDITION: awake on battery, a lower clock while idle (AWAKE_MIN_MHZ). */
-    bool want_slow = AWAKE_MIN_MHZ && !want_low && !pause && muse_state_on_battery() && !muse_console_host()
-                     && !muse_voice_in_call();
+    bool want_slow = AWAKE_MIN_MHZ && s_slow_enabled && !want_low && !pause && muse_state_on_battery()
+                     && !muse_console_host() && !muse_voice_in_call();
+#ifdef TASK_STATS
+    stats_track(muse_state_on_battery() && !muse_console_host(), want_slow);
+#endif
     if (pause == paused && want_low == s_cpu_low && want_slow == s_cpu_slow) {
         return paused;
     }
@@ -1048,6 +1235,27 @@ static bool console_command(char *line, bool whole)
         return true;
     }
 #endif
+    /* LOCAL ADDITION: the low idle clock off (0) or on (1) until the next restart, to compare the two. */
+    if (!strcmp(line, "clock.slow=0") || !strcmp(line, "clock.slow=1")) {
+        s_slow_alt_s = 0;
+        s_slow_enabled = line[11] == '1';
+        printf("@clock.slow %d\n", s_slow_enabled);
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "clock.alt=", 10)) {
+        int n = atoi(line + 10);
+        s_slow_alt_s = n > 0 && n <= 3600 ? n : 0;
+        if (!s_slow_alt_s) {
+            s_slow_enabled = true;
+        }
+#ifdef TASK_STATS
+        stats_clear();
+#endif
+        printf("@clock.alt %d\n", s_slow_alt_s);
+        fflush(stdout);
+        return true;
+    }
     bool reset = !strcmp(line, "power.reset");
     if (reset || !strcmp(line, "power")) {
         if (reset) {
@@ -1065,10 +1273,13 @@ static bool console_command(char *line, bool whole)
             free(json);
         }
         /* LOCAL ADDITION: how long, since boot, the clock was allowed to idle low while awake. */
-        printf("@clock {\"awake_min_mhz\":%d,\"allowed_now\":%s,\"allowed_s\":%lld,\"uptime_s\":%lld}\n",
-               AWAKE_MIN_MHZ, s_cpu_slow ? "true" : "false",
+        printf("@clock {\"awake_min_mhz\":%d,\"pm_err\":%d,\"allowed_now\":%s,\"allowed_s\":%lld,\"uptime_s\":%lld}\n",
+               AWAKE_MIN_MHZ, s_pm_err, s_cpu_slow ? "true" : "false",
                (long long)((s_slow_total_us + (s_cpu_slow ? esp_timer_get_time() - s_slow_since_us : 0)) / 1000000),
                (long long)(esp_timer_get_time() / 1000000));
+#ifdef TASK_STATS
+        stats_print();
+#endif
         fflush(stdout);
         return true;
     }
